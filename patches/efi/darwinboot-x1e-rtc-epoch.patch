@@ -1,0 +1,121 @@
+--- a/DarwinBootPkg/Driver/DarwinBoot.c
++++ b/DarwinBootPkg/Driver/DarwinBoot.c
+@@ -6,6 +6,7 @@
+ #include <Library/DebugLib.h>
+ #include <Library/MemoryAllocationLib.h>
+ #include <Library/UefiBootServicesTableLib.h>
++#include <Library/UefiRuntimeServicesTableLib.h>
+ #include <Library/PrintLib.h>
+ #include <Library/UefiLib.h>
+ #include <Guid/HobList.h>
+@@ -801,6 +802,92 @@
+   Inputs[DARWIN_INPUT_PAYLOAD_DISK].State |= DARWIN_INPUT_VERIFIED;
+ }
+ 
++// Convert a UEFI calendar reading to UTC seconds since 1970. EFI_TIME carries local
++// fields plus TimeZone (minutes east of UTC); 0x07ff means unspecified, in which case
++// firmware RTC fields are taken as UTC.
++STATIC
++BOOLEAN
++EfiTimeToUnixEpoch (
++  IN  CONST EFI_TIME *Time,
++  OUT UINT32         *Epoch
++  )
++{
++  if ((Time == NULL) || (Epoch == NULL) ||
++      (Time->Year < 2020) || (Time->Year > 2100) ||
++      (Time->Month < 1) || (Time->Month > 12) ||
++      (Time->Day < 1) || (Time->Day > 31) ||
++      (Time->Hour > 23) || (Time->Minute > 59) || (Time->Second > 59)) {
++    return FALSE;
++  }
++
++  INT32  Days;
++  INT32  Era;
++  UINT32 Yoe;
++  UINT32 Doy;
++  UINT32 Doe;
++  INT64  Secs;
++  UINT32 Month = Time->Month;
++  INT32  Year = (INT32)Time->Year;
++
++  if (Month <= 2) {
++    Year -= 1;
++    Month += 9;
++  } else {
++    Month -= 3;
++  }
++  Era = (Year >= 0) ? (Year / 400) : ((Year - 399) / 400);
++  Yoe = (UINT32)(Year - Era * 400);
++  Doy = (153 * Month + 2) / 5 + Time->Day - 1;
++  Doe = Yoe * 365 + Yoe / 4 - Yoe / 100 + Doy;
++  Days = Era * 146097 + (INT32)Doe - 719468;
++  Secs = (INT64)Days * 86400 + (INT64)Time->Hour * 3600 +
++         (INT64)Time->Minute * 60 + Time->Second;
++  if (Time->TimeZone != 0x07FF) {
++    Secs -= (INT64)(INT32)Time->TimeZone * 60;
++  }
++  if ((Secs < 1577836800LL) || (Secs > 4102444800LL)) {
++    return FALSE;
++  }
++  *Epoch = (UINT32)Secs;
++  return TRUE;
++}
++
++STATIC
++VOID
++AppendRtcEpochBootArg (
++  IN OUT CHAR8 *CommandLine,
++  IN     UINTN  CommandLineSize
++  )
++{
++  EFI_TIME   EfiTime;
++  EFI_STATUS Status;
++  UINT32     Epoch = 0;
++  CHAR8      Arg[40];
++  UINTN      ArgLen;
++  UINTN      Len;
++  UINTN      Need;
++
++  ZeroMem (&EfiTime, sizeof (EfiTime));
++  Status = gRT->GetTime (&EfiTime, NULL);
++  if (EFI_ERROR (Status) || !EfiTimeToUnixEpoch (&EfiTime, &Epoch)) {
++    Print (L"DARWINBOOT: RTC epoch unavailable (%r), boot args unchanged\n", Status);
++    return;
++  }
++  ArgLen = AsciiSPrint (Arg, sizeof (Arg), "x1e-boot-epoch=%u", Epoch);
++  Len = AsciiStrLen (CommandLine);
++  Need = ArgLen + ((Len == 0) ? 0 : 1);
++  if (Len + Need >= CommandLineSize) {
++    Print (L"DARWINBOOT: RTC epoch %u dropped, boot args full (%lu + %lu)\n",
++           Epoch, (UINT64)Len, (UINT64)Need);
++    return;
++  }
++  if (Len != 0) {
++    CommandLine[Len++] = ' ';
++  }
++  CopyMem (CommandLine + Len, Arg, ArgLen + 1);
++  Print (L"DARWINBOOT: rtc epoch %u (tz %d)\n", Epoch, (INT32)EfiTime.TimeZone);
++}
++
+ STATIC
+ EFI_STATUS
+ EFIAPI
+@@ -890,6 +977,7 @@
+       CommandLine[Index] = (CHAR8)Request->BootArgs[Index];
+     }
+   }
++  AppendRtcEpochBootArg (CommandLine, sizeof (CommandLine));
+   Root = NULL;
+   Image = NULL;
+   Tree = NULL;
+--- a/DarwinBootPkg/Driver/DarwinBoot.inf
++++ b/DarwinBootPkg/Driver/DarwinBoot.inf
+@@ -28,6 +28,7 @@
+   MemoryAllocationLib
+   PrintLib
+   UefiBootServicesTableLib
++  UefiRuntimeServicesTableLib
+   UefiDriverEntryPoint
+   UefiLib
+ 

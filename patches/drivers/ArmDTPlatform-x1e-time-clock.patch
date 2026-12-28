@@ -1,0 +1,80 @@
+--- a/ArmDTPlatform/ArmDTPlatform.cpp
++++ b/ArmDTPlatform/ArmDTPlatform.cpp
+@@ -24,6 +24,7 @@
+ #include <libkern/c++/OSIterator.h>
+ #include <libkern/c++/OSNumber.h>
+ #include <libkern/c++/OSSymbol.h>
++#include <kern/clock.h>
+ #include <pexpert/pexpert.h>
+ 
+ // Observation counters describe actual published nubs, not started drivers.
+@@ -47,8 +48,10 @@
+   const char *deleteList (void) override;
+   const char *excludeList (void) override;
+   long getGMTTimeOfDay (void) override;
++  void setGMTTimeOfDay (long secs) override;
+ private:
+-  IOMemoryMap *fRTC = nullptr;
++  long fClockBaseSecs = 1796200000L; // 2026-12-02 UTC floor when no UEFI epoch is supplied
++  uint64_t fClockBaseAbs = 0;
+   IOMemoryMap *fBatteryMap = nullptr;
+   DroidVMGoldfishBattery *fBattery = nullptr;
+   bool hasNVRAMProxy (IOService *provider);
+@@ -364,13 +367,8 @@
+       nub->release ();
+       continue;
+     }
+-    // The platform clock must be ready before clock_initialize_calendar, not after userspace time sync.
+     OSData *compatible = OSDynamicCast (OSData, nub->getProperty ("compatible"));
+-    if (compatible != nullptr && compatible->getLength () == sizeof ("arm,pl030") &&
+-        memcmp (compatible->getBytesNoCopy (), "arm,pl030", sizeof ("arm,pl030")) == 0) {
+-      nub->getResources ();
+-      fRTC = nub->mapDeviceMemoryWithIndex (0, kIOMapAnywhere | kIOMapInhibitCache);
+-    } else if (compatible != nullptr && compatible->getLength () == sizeof ("google,goldfish-battery") &&
++    if (compatible != nullptr && compatible->getLength () == sizeof ("google,goldfish-battery") &&
+                memcmp (compatible->getBytesNoCopy (), "google,goldfish-battery", sizeof ("google,goldfish-battery")) == 0) {
+       nub->getResources ();
+       if (fBatteryMap == nullptr) {
+@@ -388,11 +386,21 @@
+ 
+ long ArmDTPlatform::getGMTTimeOfDay (void)
+ {
+-  if (fRTC == nullptr) { return IODTPlatformExpert::getGMTTimeOfDay (); }
+-  uint32_t seconds;
+-  const uintptr_t address = fRTC->getVirtualAddress ();
+-  __asm__ volatile ("ldr %w0, [%1]" : "=r" (seconds) : "r" (address) : "memory");
+-  return seconds;
++  const uint64_t now = mach_absolute_time ();
++  if (fClockBaseAbs == 0) {
++    fClockBaseAbs = now;
++  }
++  uint64_t ns = 0;
++  absolutetime_to_nanoseconds (now - fClockBaseAbs, &ns);
++  return fClockBaseSecs + static_cast<long> (ns / 1000000000ULL);
++}
++
++void ArmDTPlatform::setGMTTimeOfDay (long secs)
++{
++  if (secs > 1577836800L) {
++    fClockBaseSecs = secs;
++    fClockBaseAbs = mach_absolute_time ();
++  }
+ }
+ 
+ static bool dtCompatibleMatches (IOService *provider, const char *needle)
+@@ -561,6 +569,15 @@
+   if (!IODTPlatformExpert::configure (provider)) {
+     return false;
+   }
++  uint32_t bootEpoch = 0;
++  if (PE_parse_boot_argn ("x1e-boot-epoch", &bootEpoch, sizeof bootEpoch) &&
++      bootEpoch > 1577836800u && bootEpoch < 4102444800u) {
++    fClockBaseSecs = static_cast<long> (bootEpoch);
++    fClockBaseAbs = 0;
++    kprintf ("[x1e-rtc] boot epoch %u from UEFI\n", bootEpoch);
++  } else {
++    kprintf ("[x1e-rtc] x1e-boot-epoch absent; using floor %ld\n", fClockBaseSecs);
++  }
+   // Backport UniXNU/ArmDTPlatform 6efa85bb: XNU IOKitInitializeTime waits up to
+   // 30 s for the "IORTC" resource when /arm-io/rtc is absent from the device tree.
+   IORegistryEntry *rtc = provider->childFromPath ("arm-io/rtc", gIODTPlane);
