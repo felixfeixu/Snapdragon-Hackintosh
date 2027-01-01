@@ -18,7 +18,7 @@ diff --git a/cpp/pm4-a740/src/emitter.cpp b/cpp/pm4-a740/src/emitter.cpp
 index f1a1107..f654296 100644
 --- a/cpp/pm4-a740/src/emitter.cpp
 +++ b/cpp/pm4-a740/src/emitter.cpp
-@@ -869,6 +869,37 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+@@ -869,6 +869,46 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
          }
          return mask;
      };
@@ -31,8 +31,15 @@ index f1a1107..f654296 100644
 +    // format 0 makes RB discard the writes (Mesa tu_cmd_buffer.cc, unused attachments).
 +    // Every BEGIN_PASS reader must use this helper so that pass fusion sees the same attachments.
 +    auto read_render_pass = [&](uint32_t b_ci) -> NmRenderPassBeginPayload {
-+        const auto &bc = commands[b_ci];
 +        NmRenderPassBeginPayload rp{};
++        if (b_ci >= hdr.command_count) return rp;
++        const auto &bc = commands[b_ci];
++        if (bc.payload_bytes < sizeof(rp) ||
++            bc.payload_offset > batch_len ||
++            hdr.payload_offset > batch_len - bc.payload_offset ||
++            sizeof(rp) > batch_len - hdr.payload_offset - bc.payload_offset) {
++            return rp;
++        }
 +        std::memcpy(&rp, batch_bytes + hdr.payload_offset + bc.payload_offset, sizeof(rp));
 +        if (rp.color_count < 2u || rp.color_count > 8u || rp.sample_count > 1u) return rp;
 +        auto transient = [&](uint32_t i) -> bool {
@@ -43,7 +50,9 @@ index f1a1107..f654296 100644
 +        };
 +        if (!transient(rp.color_count - 1u)) return rp;
 +        uint32_t read_mask = 0u;
-+        for (uint32_t j = b_ci + 1u; j < hdr.command_count && commands[j].opcode != NM_CMD_END_PASS; ++j) {
++        for (uint32_t j = b_ci + 1u;
++             j < hdr.command_count && commands[j].opcode != NM_CMD_END_PASS && commands[j].opcode != NM_CMD_BEGIN_PASS;
++             ++j) {
 +            read_mask |= bind_fb_fetch_mask(commands[j]);
 +        }
 +        while (rp.color_count > 1u && transient(rp.color_count - 1u) &&
